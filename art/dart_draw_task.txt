@@ -1,0 +1,250 @@
+# MainSub의 CustomCode 하나에서 실행한다. 기존 초기화 6개와 loop.txt는 중복 실행하지 않는다.
+# 최초 실행은 좌표 수신만 한다. 실제 측정값과 경로를 확인한 후에만 이동을 활성화한다.
+ENABLE_MOTION = False
+AIR_TEST = True  # 이동을 켜더라도 먼저 종이에서 띄운 경로로 시험한다.
+
+# 정상 TCP로 측정한 본인의 값만 입력한다. 친구의 좌표를 사용하지 않는다.
+READY_POSE = None
+PAPER_ORIGIN = None
+PAPER_X_IN_BASE = None  # 그림판 오른쪽 방향. 예: [1, 0] 또는 [0, 1]
+PAPER_Y_IN_BASE = None  # 그림판 아래 방향. 예: [-1, 0] 또는 [0, -1]
+PEN_LIFT_MM = None
+TRAVEL_SPEED = None
+DRAW_SPEED = None
+MOTION_ACC = None
+
+# 종이 0/75/150mm 격자 지점에서 측정한 Base Z. 행은 위->아래, 열은 왼쪽->오른쪽.
+# 네 구역이 공유하는 경계와 중앙의 높이를 보간한다.
+SURFACE_Z = [[None, None, None], [None, None, None], [None, None, None]]
+
+MAX_POINTS = 1000
+MAX_PLAN_POINTS = 5000
+SEGMENT_MM = 2.0
+
+
+def valid_number(value):
+    return value is not None and value == value and abs(value) < 1000000
+
+
+def motion_config_ok():
+    if not ENABLE_MOTION:
+        tp_log("Motion disabled: receive-only test")
+        return False
+    if READY_POSE is None or PAPER_ORIGIN is None:
+        return False
+    if len(READY_POSE) != 6 or len(PAPER_ORIGIN) != 6:
+        return False
+    for value in READY_POSE:
+        if not valid_number(value):
+            return False
+    for value in PAPER_ORIGIN:
+        if not valid_number(value):
+            return False
+    axes = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+    if PAPER_X_IN_BASE not in axes or PAPER_Y_IN_BASE not in axes:
+        return False
+    if PAPER_X_IN_BASE[0] * PAPER_Y_IN_BASE[0] + PAPER_X_IN_BASE[1] * PAPER_Y_IN_BASE[1] != 0:
+        return False
+    for value in [PEN_LIFT_MM, TRAVEL_SPEED, DRAW_SPEED, MOTION_ACC]:
+        if not valid_number(value) or value <= 0:
+            return False
+    if len(SURFACE_Z) != 3:
+        return False
+    for row in SURFACE_Z:
+        if len(row) != 3:
+            return False
+        for value in row:
+            if not valid_number(value):
+                return False
+    return True
+
+
+def surface_z(x, y):
+    column = 0
+    row = 0
+    if x >= 75:
+        column = 1
+    if y >= 75:
+        row = 1
+    u = (x - column * 75.0) / 75.0
+    v = (y - row * 75.0) / 75.0
+    top = SURFACE_Z[row][column] * (1 - u) + SURFACE_Z[row][column + 1] * u
+    bottom = SURFACE_Z[row + 1][column] * (1 - u) + SURFACE_Z[row + 1][column + 1] * u
+    return top * (1 - v) + bottom * v
+
+
+def paper_pose(x, y, z):
+    base_x = PAPER_ORIGIN[0] + PAPER_X_IN_BASE[0] * x + PAPER_Y_IN_BASE[0] * y
+    base_y = PAPER_ORIGIN[1] + PAPER_X_IN_BASE[1] * x + PAPER_Y_IN_BASE[1] * y
+    return posx(base_x, base_y, z, PAPER_ORIGIN[3], PAPER_ORIGIN[4], PAPER_ORIGIN[5])
+
+
+def drawing_z(x, y):
+    z = surface_z(x, y)
+    if AIR_TEST:
+        z = z + PEN_LIFT_MM
+    return z
+
+
+def make_motion_plan(samples):
+    # 전체 경로를 먼저 계산한다. 설정 미완료/점수 초과면 움직이지 않는다.
+    if not motion_config_ok() or len(samples) == 0:
+        return None
+    if samples[0][2] != 0 or samples[-1][2] != 0:
+        return None
+    highest = SURFACE_Z[0][0]
+    for row in SURFACE_Z:
+        for value in row:
+            if value > highest:
+                highest = value
+    safe_z = highest + PEN_LIFT_MM
+    if AIR_TEST:
+        safe_z = safe_z + PEN_LIFT_MM
+    approach_z = max(safe_z, READY_POSE[2])
+    plan = [[READY_POSE, TRAVEL_SPEED]]
+    plan.append([posx(READY_POSE[0], READY_POSE[1], approach_z, READY_POSE[3], READY_POSE[4], READY_POSE[5]), TRAVEL_SPEED])
+    last_x = samples[0][0] / 10.0
+    last_y = samples[0][1] / 10.0
+    plan.append([paper_pose(last_x, last_y, approach_z), TRAVEL_SPEED])
+    plan.append([paper_pose(last_x, last_y, safe_z), TRAVEL_SPEED])
+    last_pen = 0
+    for sample in samples:
+        x = sample[0] / 10.0
+        y = sample[1] / 10.0
+        pen = sample[2]
+        if pen == 0:
+            # XY로 이동하기 전에 현재 위치에서 펜을 먼저 올린다.
+            if last_pen == 1:
+                plan.append([paper_pose(last_x, last_y, safe_z), DRAW_SPEED])
+            plan.append([paper_pose(x, y, safe_z), TRAVEL_SPEED])
+        elif last_pen == 0:
+            plan.append([paper_pose(x, y, safe_z), TRAVEL_SPEED])
+            plan.append([paper_pose(x, y, drawing_z(x, y)), DRAW_SPEED])
+        else:
+            distance = ((x - last_x) ** 2 + (y - last_y) ** 2) ** 0.5
+            steps = int(distance / SEGMENT_MM) + 1
+            for step in range(1, steps + 1):
+                t = float(step) / steps
+                sx = last_x + (x - last_x) * t
+                sy = last_y + (y - last_y) * t
+                plan.append([paper_pose(sx, sy, drawing_z(sx, sy)), DRAW_SPEED])
+        if len(plan) > MAX_PLAN_POINTS:
+            return None
+        last_x = x
+        last_y = y
+        last_pen = pen
+    plan.append([paper_pose(last_x, last_y, approach_z), TRAVEL_SPEED])
+    plan.append([posx(READY_POSE[0], READY_POSE[1], approach_z, READY_POSE[3], READY_POSE[4], READY_POSE[5]), TRAVEL_SPEED])
+    plan.append([READY_POSE, TRAVEL_SPEED])
+    if len(plan) > MAX_PLAN_POINTS:
+        return None
+    return plan
+
+
+last_job = get_modbus_slave(147)
+received_points = []
+last_sequence = 0
+receiver_state = 0
+total_points = 0
+idle_ticks = 0
+set_modbus_slave(144, 0)
+set_modbus_slave(148, 0)
+set_modbus_slave(145, 0)
+tp_log("DRAW TASK: waiting for coordinates")
+
+while True:
+    command = get_modbus_slave(149)
+    job = get_modbus_slave(147)
+
+    if command == 1 and job != 0 and job != last_job:
+        if receiver_state == 0 or receiver_state == 2 or receiver_state == 4:
+            total_points = get_modbus_slave(146)
+            if total_points < 1 or total_points > MAX_POINTS or get_modbus_slave(140) != 0:
+                receiver_state = 9
+                set_modbus_slave(145, 9)
+            else:
+                received_points = []
+                last_sequence = 0
+                last_job = job
+                idle_ticks = 0
+                receiver_state = 1
+                set_modbus_slave(144, 0)
+                set_modbus_slave(145, 1)
+                set_modbus_slave(148, job)
+        else:
+            receiver_state = 9
+            set_modbus_slave(145, 9)
+
+    if receiver_state == 1:
+        idle_ticks = idle_ticks + 1
+        if job != last_job:
+            receiver_state = 9
+        elif command == 1:
+            sequence = get_modbus_slave(140)
+            if sequence != last_sequence:
+                if sequence != last_sequence + 1 or sequence > total_points:
+                    receiver_state = 9
+                else:
+                    x = get_modbus_slave(141)
+                    y = get_modbus_slave(142)
+                    pen = get_modbus_slave(143)
+                    if x < 0 or x > 1500 or y < 0 or y > 1500 or (pen != 0 and pen != 1):
+                        receiver_state = 9
+                    else:
+                        received_points.append([x, y, pen])
+                        last_sequence = sequence
+                        idle_ticks = 0
+                        set_modbus_slave(144, sequence)
+        elif command == 2:
+            if len(received_points) == total_points and last_sequence == total_points:
+                receiver_state = 2
+                set_modbus_slave(145, 2)
+                tp_log("Drawing received: " + str(total_points))
+            else:
+                receiver_state = 9
+        else:
+            receiver_state = 9
+        if receiver_state == 1 and idle_ticks >= 300:
+            receiver_state = 9
+        if receiver_state == 9:
+            set_modbus_slave(145, 9)
+
+    elif command == 3:
+        if receiver_state == 2 and job == last_job:
+            plan = make_motion_plan(received_points)
+            if plan is None:
+                receiver_state = 9
+                set_modbus_slave(145, 9)
+                tp_log("Drawing blocked: check motion configuration and path size")
+            else:
+                receiver_state = 3
+                set_modbus_slave(145, 3)
+                for item in plan:
+                    result = movel(item[0], vel=item[1], acc=MOTION_ACC, radius=0, ref=DR_BASE, mod=DR_MV_MOD_ABS)
+                    if result != 0:
+                        receiver_state = 9
+                        set_modbus_slave(145, 9)
+                        break
+                if receiver_state == 3:
+                    receiver_state = 4
+                    set_modbus_slave(145, 4)
+                    if AIR_TEST:
+                        tp_log("Air path finished")
+                    else:
+                        tp_log("Drawing finished")
+                plan = []
+        elif receiver_state == 2:
+            receiver_state = 9
+            set_modbus_slave(145, 9)
+
+    elif command == 4:
+        if receiver_state == 0 or receiver_state == 2 or receiver_state == 4:
+            received_points = []
+            last_sequence = 0
+            total_points = 0
+            set_modbus_slave(144, 0)
+            set_modbus_slave(148, 0)
+            receiver_state = 0
+            set_modbus_slave(145, 0)
+
+    wait(0.05)

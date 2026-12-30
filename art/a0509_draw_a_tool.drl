@@ -1,0 +1,166 @@
+## Title : a0509_draw_a
+## Time : 2026-12-07 09:38:32
+Global_ready = posx(478.41,91.04,320.99,87.54,179.64,-2.57)
+Global_home = posx(10.45,266.20,316.26,87.66,179.63,-2.46)
+Global_down = posx(478.41,91.15,143.72,87.52,179.64,-2.59)
+
+
+set_singular_handling(DR_AVOID)
+set_velj(60.0)
+set_accj(100.0)
+set_velx(250.0, 80.625)
+set_accx(1000.0, 322.5)
+gLoop093832521 = 0
+while gLoop093832521 < 1:
+    # MoveLNode
+    movel(Global_ready, radius=0.00, ref=0, mod=DR_MV_MOD_ABS, ra=DR_MV_RA_DUPLICATE, app_type=DR_MV_APP_NONE)
+    # Global_down은 종이 원점의 접촉 자세로 사용한다.
+    # 좌표를 받기 전에는 종이 쪽으로 내려가지 않는다.
+    # CustomCodeNode
+    last_job = get_modbus_slave(147)
+    # CustomCodeNode
+    received_points = []
+    # CustomCodeNode
+    last_sequence = 0
+    # CustomCodeNode
+    set_modbus_slave(144, 0)
+    # CustomCodeNode
+    set_modbus_slave(145, 0)
+    # CustomCodeNode
+    set_modbus_slave(148, 0)
+    # CustomCodeNode
+    # 기존 초기화 CustomCode 6개 다음에 실행한다.
+    # 수신/저장 후 149번=3 요청이 있을 때만 그림 경로를 실행한다.
+    # 1000은 최초 시험용 제한이며 실제 컨트롤러 저장 용량을 보장하지 않는다.
+    max_points = 1000
+    receiver_state = 0
+    total_points = 0
+    idle_ticks = 0
+    
+    while True:
+        command = get_modbus_slave(149)
+        job = get_modbus_slave(147)
+    
+        # 새 그림 시작. 같은 JOB을 반복해서 초기화하지 않는다.
+        if command == 1 and job != 0 and job != last_job:
+            if receiver_state == 0 or receiver_state == 2 or receiver_state == 4:
+                total_points = get_modbus_slave(146)
+                if total_points < 1 or total_points > max_points or get_modbus_slave(140) != 0:
+                    receiver_state = 9
+                    set_modbus_slave(145, 9)
+                else:
+                    received_points = []
+                    last_sequence = 0
+                    last_job = job
+                    idle_ticks = 0
+                    receiver_state = 1
+                    set_modbus_slave(144, 0)
+                    set_modbus_slave(145, 1)
+                    set_modbus_slave(148, job)
+            else:
+                receiver_state = 9
+                set_modbus_slave(145, 9)
+    
+        if receiver_state == 1:
+            idle_ticks = idle_ticks + 1
+            if job != last_job:
+                receiver_state = 9
+                set_modbus_slave(145, 9)
+            elif command == 1:
+                sequence = get_modbus_slave(140)
+                if sequence != last_sequence:
+                    if sequence != last_sequence + 1 or sequence > total_points:
+                        receiver_state = 9
+                        set_modbus_slave(145, 9)
+                    else:
+                        x = get_modbus_slave(141)
+                        y = get_modbus_slave(142)
+                        pen = get_modbus_slave(143)
+                        # 0~150mm 영역. 받은 값은 mm의 10배이다.
+                        if x < 0 or x > 1500 or y < 0 or y > 1500 or (pen != 0 and pen != 1):
+                            receiver_state = 9
+                            set_modbus_slave(145, 9)
+                        else:
+                            received_points.append([x, y, pen])
+                            last_sequence = sequence
+                            idle_ticks = 0
+                            set_modbus_slave(144, sequence)
+            elif command == 2:
+                if len(received_points) == total_points and last_sequence == total_points:
+                    receiver_state = 2
+                    set_modbus_slave(145, 2)
+                    tp_log("Drawing received: " + str(total_points))
+                else:
+                    receiver_state = 9
+                    set_modbus_slave(145, 9)
+            else:
+                receiver_state = 9
+                set_modbus_slave(145, 9)
+    
+            # 수신 중 새 좌표/종료 명령 없이 약 15초 이상 지나면 오류 처리.
+            if receiver_state == 1 and idle_ticks >= 300:
+                receiver_state = 9
+                set_modbus_slave(145, 9)
+    
+        # 기존 Python의 그리기 요청(149=3), 진행/완료 응답(145=3/4).
+        if command == 3 and receiver_state == 2:
+            if job != last_job or len(received_points) != total_points or received_points[0][2] != 0 or received_points[-1][2] != 0:
+                receiver_state = 9
+                set_modbus_slave(145, 9)
+            else:
+                # Global_down의 공구 -Z 방향을 펜 후퇴 방향으로 사용한다.
+                # ready와 down의 차이를 그 방향에 투영해 기존 대기 높이를 활용한다.
+                Global_up_unit = trans(Global_down, [0, 0, -1, 0, 0, 0], DR_TOOL)
+                Global_nx = Global_up_unit[0] - Global_down[0]
+                Global_ny = Global_up_unit[1] - Global_down[1]
+                Global_nz = Global_up_unit[2] - Global_down[2]
+                Global_lift_mm = (Global_ready[0] - Global_down[0]) * Global_nx + (Global_ready[1] - Global_down[1]) * Global_ny + (Global_ready[2] - Global_down[2]) * Global_nz
+                if Global_lift_mm <= 0:
+                    receiver_state = 9
+                    set_modbus_slave(145, 9)
+                    tp_log("Check ready pose and tool retreat direction")
+                else:
+                    receiver_state = 3
+                    set_modbus_slave(145, 3)
+                    Global_pen_down = False
+                    Global_previous_x = -1
+                    Global_previous_y = -1
+                    Global_previous_up = Global_ready
+                    for Global_point in received_points:
+                        # 원점 공구 X/Y 방향으로 mm 이동량을 적용한다.
+                        Global_target = trans(Global_down, [Global_point[0] / 10.0, Global_point[1] / 10.0, 0, 0, 0, 0], DR_TOOL)
+                        Global_up_pos = trans(Global_target, [0, 0, -Global_lift_mm, 0, 0, 0], DR_TOOL)
+                        if Global_point[2] == 0:
+                            # 먼저 이전 지점에서 펜을 올린 뒤 다음 획으로 이동한다.
+                            if Global_pen_down:
+                                movel(Global_previous_up, radius=0.00, ref=DR_BASE, mod=DR_MV_MOD_ABS)
+                            if not Global_pen_down or Global_point[0] != Global_previous_x or Global_point[1] != Global_previous_y:
+                                movel(Global_up_pos, radius=0.00, ref=DR_BASE, mod=DR_MV_MOD_ABS)
+                            Global_pen_down = False
+                        else:
+                            if not Global_pen_down and (Global_point[0] != Global_previous_x or Global_point[1] != Global_previous_y):
+                                movel(Global_up_pos, radius=0.00, ref=DR_BASE, mod=DR_MV_MOD_ABS)
+                            movel(Global_target, radius=0.00, ref=DR_BASE, mod=DR_MV_MOD_ABS)
+                            Global_pen_down = True
+                        Global_previous_up = Global_up_pos
+                        Global_previous_x = Global_point[0]
+                        Global_previous_y = Global_point[1]
+                    movel(Global_ready, radius=0.00, ref=DR_BASE, mod=DR_MV_MOD_ABS)
+                    receiver_state = 4
+                    set_modbus_slave(145, 4)
+                    tp_log("Drawing motion complete")
+
+        # 기존 140~149번 주소를 유지한 목록 비우기 명령.
+        if command == 4 and (receiver_state == 0 or receiver_state == 2 or receiver_state == 4):
+            received_points = []
+            total_points = 0
+            last_sequence = 0
+            receiver_state = 0
+            set_modbus_slave(144, 0)
+            set_modbus_slave(148, 0)
+            set_modbus_slave(145, 0)
+
+        wait(0.05)
+    
+    gLoop093832521 = gLoop093832521 + 1
+    break
